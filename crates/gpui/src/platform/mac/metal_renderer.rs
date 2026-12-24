@@ -388,9 +388,20 @@ impl MetalRenderer {
         self.path_intermediate_texture = Some(self.device.new_texture(&texture_descriptor));
 
         if self.path_sample_count > 1 {
+            // The samples live inside one pass: `draw_paths_to_intermediate` clears them on load and
+            // resolves them on store, and nothing else binds this texture. An Apple GPU can keep
+            // them in its tile memory alone, so there the texture takes no system memory. The GPU
+            // family decides: an Intel GPU may share its memory with the CPU and still have no such
+            // mode.
+            let storage_mode = if self.device.supports_family(metal::MTLGPUFamily::Apple1) {
+                metal::MTLStorageMode::Memoryless
+            } else {
+                metal::MTLStorageMode::Private
+            };
+
             let mut msaa_descriptor = texture_descriptor;
             msaa_descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-            msaa_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            msaa_descriptor.set_storage_mode(storage_mode);
             msaa_descriptor.set_sample_count(self.path_sample_count as _);
             self.path_intermediate_msaa_texture = Some(self.device.new_texture(&msaa_descriptor));
         } else {
