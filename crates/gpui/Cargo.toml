@@ -171,13 +171,15 @@ scap = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # Always used
 flume = "0.11"
-oo7 = { version = "0.5.0", default-features = false, features = [
-    "async-std",
-    "native_crypto",
-] }
 
 # Used in both windowing options
-ashpd = { workspace = true, optional = true }
+ashpd = { version = "0.14.3", default-features = false, features = [
+    "async-io",
+    "file_chooser",
+    "notification",
+    "open_uri",
+    "settings",
+], optional = true }
 blade-graphics = { workspace = true, optional = true }
 blade-macros = { workspace = true, optional = true }
 blade-util = { workspace = true, optional = true }
