@@ -13,8 +13,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    StrikethroughStyle, UnderlineStyle, px,
+    Bounds, DevicePixels, Hsla, IsZero, Pixels, PlatformTextSystem, Point, Result, ScaledPixels,
+    SharedString, Size, StrikethroughStyle, UnderlineStyle, px,
 };
 use anyhow::{Context as _, anyhow};
 use collections::FxHashMap;
@@ -49,6 +49,27 @@ pub(crate) const SUBPIXEL_VARIANTS_Y: u8 =
     } else {
         SUBPIXEL_VARIANTS_X
     };
+
+/// cipher patch: which of a letter's rasters stands at `origin`, in the screen's own pixels: how far
+/// past a whole pixel it is, in [`SUBPIXEL_VARIANTS_X`] steps across and [`SUBPIXEL_VARIANTS_Y`]
+/// down.
+pub(crate) fn subpixel_variant(origin: Point<ScaledPixels>) -> Point<u8> {
+    Point {
+        x: (origin.x.0.fract() * SUBPIXEL_VARIANTS_X as f32).floor() as u8,
+        y: (origin.y.0.fract() * SUBPIXEL_VARIANTS_Y as f32).floor() as u8,
+    }
+}
+
+/// cipher patch: a glyph's pixels, and where they stand ([`TextSystem::glyph_pixels`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphPixels {
+    /// Where they stand, in pixels.
+    pub bounds: Bounds<DevicePixels>,
+    /// Row by row from the top, with nothing between rows. A letter has one byte a pixel: how much
+    /// of it the letter covers. An emoji has four, its blue, green, red and alpha, the colours not
+    /// multiplied by the alpha.
+    pub bytes: Vec<u8>,
+}
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
@@ -325,6 +346,54 @@ impl TextSystem {
         let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
+    }
+
+    /// cipher patch: the pixels [`Window::paint_glyph`](crate::Window::paint_glyph) and
+    /// [`Window::paint_emoji`](crate::Window::paint_emoji) draw a glyph from, for a caller that
+    /// puts a picture of some text together itself. `origin` is the glyph's place on its baseline
+    /// in that picture, as theirs is in the window. `None` for a glyph that draws nothing, as a
+    /// space does.
+    ///
+    /// Any thread may call it. It asks the platform each time and keeps nothing: it neither fills
+    /// the table a window reads for each glyph it paints nor holds that table's lock.
+    pub fn glyph_pixels(
+        &self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        scale_factor: f32,
+        is_emoji: bool,
+    ) -> Result<Option<GlyphPixels>> {
+        let origin = origin.scale(scale_factor);
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            // Emojis have no subpixel variants, as in a window.
+            subpixel_variant: if is_emoji {
+                Point::default()
+            } else {
+                subpixel_variant(origin)
+            },
+            scale_factor,
+            is_emoji,
+        };
+        let raster_bounds = self.platform_text_system.glyph_raster_bounds(&params)?;
+        if raster_bounds.is_zero() {
+            return Ok(None);
+        }
+        let (size, bytes) = self
+            .platform_text_system
+            .rasterize_glyph(&params, raster_bounds)?;
+        let corner = origin.map(|at| DevicePixels(at.0.floor() as i32));
+        Ok(Some(GlyphPixels {
+            bounds: Bounds {
+                origin: corner + raster_bounds.origin,
+                size,
+            },
+            bytes,
+        }))
     }
 }
 
@@ -933,5 +1002,84 @@ pub(crate) fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'
         ".ZedSans" | "Zed Plex Sans" => "IBM Plex Sans",
         ".ZedMono" | "Zed Plex Mono" => "Lilex",
         _ => name,
+    }
+}
+
+// cipher patch: a glyph's pixels, from a real text system.
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", feature = "font-kit"),
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            any(feature = "wayland", feature = "x11")
+        )
+    )
+))]
+mod glyph_pixels_tests {
+    use super::*;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    use crate::platform::CosmicTextSystem as SystemText;
+    #[cfg(target_os = "macos")]
+    use crate::platform::MacTextSystem as SystemText;
+    use crate::point;
+
+    const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+
+    #[test]
+    fn a_glyphs_pixels_are_the_ones_a_window_draws_it_from() {
+        let text = TextSystem::new(Arc::new(SystemText::new()));
+        text.add_fonts(vec![Cow::Borrowed(LILEX)]).unwrap();
+        let font_id = text.font_id(&font("Lilex")).unwrap();
+        let glyph = |ch| {
+            text.platform_text_system
+                .glyph_for_char(font_id, ch)
+                .unwrap()
+        };
+        // 13 points at two pixels to a point, on a baseline 20 points down: 40 pixels.
+        let at = |x: f32, ch: char| {
+            text.glyph_pixels(
+                point(px(x), px(20.)),
+                font_id,
+                glyph(ch),
+                px(13.),
+                2.,
+                false,
+            )
+            .unwrap()
+        };
+        let whole = at(10., 'H').unwrap();
+        let Size { width, height } = whole.bounds.size;
+        assert_eq!(whole.bytes.len(), (width.0 * height.0) as usize);
+        assert!(whole.bytes.iter().any(|covered| *covered > 100));
+        let foot = whole.bounds.origin.y.0 + height.0;
+        assert!((39..=41).contains(&foot), "on its baseline: {foot}");
+
+        let next = at(10.5, 'H').unwrap();
+        assert_eq!(next.bytes, whole.bytes, "a whole pixel on, the same pixels");
+        assert_eq!(next.bounds.origin.x.0, whole.bounds.origin.x.0 + 1);
+
+        let half = at(10.25, 'H').unwrap();
+        assert_ne!(half.bytes, whole.bytes, "half a pixel on, others");
+        // What a window's atlas keeps for a letter painted there.
+        let kept = RenderGlyphParams {
+            font_id,
+            glyph_id: glyph('H'),
+            font_size: px(13.),
+            subpixel_variant: Point { x: 2, y: 0 },
+            scale_factor: 2.,
+            is_emoji: false,
+        };
+        assert_eq!(
+            text.rasterize_glyph(&kept).unwrap(),
+            (half.bounds.size, half.bytes)
+        );
+
+        assert_eq!(at(10., ' '), None, "a space draws nothing");
+        let elsewhere = std::thread::scope(|threads| {
+            let other = threads.spawn(|| at(10., 'H'));
+            other.join().unwrap()
+        });
+        assert_eq!(elsewhere, Some(whole), "the same from another thread");
     }
 }
