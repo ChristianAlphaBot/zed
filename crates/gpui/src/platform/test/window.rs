@@ -360,8 +360,13 @@ impl PlatformAtlas for TestAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        let mut state = self.0.lock();
-        state.tiles.remove(key);
+        let mut lock = self.0.lock();
+        let state = &mut *lock;
+        if let Some(entry) = state.tiles.get_mut(key) {
+            state
+                .sweep
+                .drop_image(key, entry, std::time::Instant::now());
+        }
     }
 
     fn usage(&self) -> crate::AtlasUsage {

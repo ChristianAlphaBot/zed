@@ -2149,9 +2149,9 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
-        // cipher patch: let go of the glyphs and SVGs no frame draws any more. The frame just
-        // drawn is the only one a later frame copies primitives from (`reuse_paint`), so the
-        // atlas keeps every tile it holds ([`crate::AtlasSweep`]).
+        // cipher patch: let go of the glyphs and SVGs no frame draws any more, and of the places of
+        // dropped images. The frame just drawn is the only one a later frame copies primitives
+        // from (`reuse_paint`), so the atlas keeps every tile it holds ([`crate::AtlasSweep`]).
         self.sprite_atlas.sweep(&self.rendered_frame.scene);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -3409,6 +3409,9 @@ impl Window {
     }
 
     /// Removes an image from the sprite atlas.
+    ///
+    /// cipher patch: on macOS its place goes to other images once no frame can still be read from
+    /// it, some frames later ([`crate::AtlasSweep`]).
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {

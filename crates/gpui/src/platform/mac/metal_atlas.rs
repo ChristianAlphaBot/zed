@@ -33,7 +33,8 @@ struct MetalAtlasState {
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
-    /// cipher patch: when it lets go of the glyphs and SVGs no frame draws any more.
+    /// cipher patch: when it lets go of the glyphs and SVGs no frame draws any more, and of the
+    /// places of dropped images.
     sweep: AtlasSweep,
 }
 
@@ -83,34 +84,15 @@ impl PlatformAtlas for MetalAtlas {
         usage
     }
 
+    /// cipher patch: the image's place is given back by [`Self::sweep`], once no frame can still be
+    /// read from it.
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
-        let Some(id) = lock.tiles_by_key.get(key).map(|v| v.tile.texture_id) else {
-            return;
-        };
-
-        let textures = match id.kind {
-            AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut lock.polychrome_textures,
-        };
-
-        let Some(texture_slot) = textures
-            .textures
-            .iter_mut()
-            .find(|texture| texture.as_ref().is_some_and(|v| v.id == id))
-        else {
-            return;
-        };
-
-        if let Some(mut texture) = texture_slot.take() {
-            texture.decrement_ref_count();
-
-            if texture.is_unreferenced() {
-                textures.free_list.push(id.index as usize);
-                lock.tiles_by_key.remove(key);
-            } else {
-                *texture_slot = Some(texture);
-            }
+        let state = &mut *lock;
+        if let Some(entry) = state.tiles_by_key.get_mut(key) {
+            state
+                .sweep
+                .drop_image(key, entry, std::time::Instant::now());
         }
     }
 
@@ -126,11 +108,9 @@ impl PlatformAtlas for MetalAtlas {
         for tile in &freed {
             state.release(tile);
         }
-        // A texture is let go only once no key points into it, never on its count alone: upstream's
-        // `remove` counts an image out but keeps its key while the texture is still counted, so a
-        // count can read zero while that image, in the frame about to be presented, is still drawn
-        // from the texture. A count above zero always has a key behind it, so only a texture
-        // counted down to zero is looked at.
+        // A texture is let go only once no key points into it, read from the keys and never from
+        // its count alone: a frame about to be presented may still be drawn from it. A count above
+        // zero always has a key behind it, so only a texture counted down to zero is looked at.
         let mut emptied: Vec<AtlasTextureId> = Vec::new();
         for tile in &freed {
             let id = tile.texture_id;
@@ -179,8 +159,6 @@ impl MetalAtlasState {
             return;
         };
         texture.allocator.deallocate(tile.tile_id.into());
-        // Upstream's `remove` may already have counted an image out of this texture: never below
-        // zero.
         texture.live_atlas_keys = texture.live_atlas_keys.saturating_sub(1);
     }
 
@@ -342,14 +320,6 @@ impl MetalAtlasTexture {
             _ => unimplemented!(),
         }
     }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
-        self.live_atlas_keys == 0
-    }
 }
 
 impl From<Size<DevicePixels>> for etagere::Size {
@@ -400,7 +370,7 @@ mod sweep_tests {
     use std::time::Duration;
 
     #[test]
-    fn a_texture_an_image_is_still_drawn_from_stays_when_its_count_runs_out() {
+    fn a_texture_a_dropped_image_is_still_drawn_from_stays_until_no_frame_holds_it() {
         let Some(device) = Device::system_default() else {
             return;
         };
@@ -432,7 +402,6 @@ mod sweep_tests {
         };
         let drawn = insert(&image);
         assert_eq!(drawn.texture_id, insert(&emoji).texture_id, "one texture");
-        // Upstream's `remove` counts the image out and keeps its key: the emoji still counts.
         atlas.remove(&image);
         let mut frame = Scene::default();
         frame.polychrome_sprites.push(PolychromeSprite {
@@ -445,8 +414,8 @@ mod sweep_tests {
             corner_radii: Default::default(),
             tile: drawn.clone(),
         });
-        // The clock starts, then two sweeps without a paint of the emoji let it go, and the
-        // texture's count reaches zero while the frame still draws the image from it.
+        // The clock starts, then two sweeps without a paint of the emoji let it go, while the
+        // frame still draws the dropped image from the texture.
         for _ in 0..3 {
             atlas.sweep(&frame);
         }
@@ -454,5 +423,13 @@ mod sweep_tests {
         assert!(atlas.0.lock().tiles_by_key.contains_key(&image));
         // What the frame's present reads: a texture let go here was an unwrap of nothing.
         assert_eq!(atlas.metal_texture(drawn.texture_id).width(), 1024);
+        // The third frame without the image gives its place back, and the texture, empty, goes.
+        for _ in 0..2 {
+            atlas.sweep(&Scene::default());
+            assert_eq!(atlas.usage().textures, 1);
+        }
+        atlas.sweep(&Scene::default());
+        assert!(!atlas.0.lock().tiles_by_key.contains_key(&image));
+        assert_eq!(atlas.usage().textures, 0);
     }
 }

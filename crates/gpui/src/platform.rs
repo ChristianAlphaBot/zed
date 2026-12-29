@@ -847,8 +847,9 @@ pub(crate) trait PlatformAtlas: Send + Sync {
     fn usage(&self) -> AtlasUsage {
         AtlasUsage::default()
     }
-    /// cipher patch: let go of the glyphs and SVGs no frame draws any more ([`AtlasSweep`]),
-    /// `scene` being the frame just drawn. An atlas that keeps every tile does nothing.
+    /// cipher patch: let go of the glyphs and SVGs no frame draws any more, and of the places of
+    /// dropped images ([`AtlasSweep`]), `scene` being the frame just drawn. An atlas that keeps
+    /// every tile does nothing.
     fn sweep(&self, _scene: &Scene) {}
 }
 
@@ -862,6 +863,8 @@ pub(crate) trait PlatformAtlas: Send + Sync {
 pub(crate) struct AtlasEntry {
     pub(crate) tile: AtlasTile,
     used: u64,
+    /// For an image its caller dropped: the last frame that held it, and when.
+    dropped: Option<(u64, Instant)>,
 }
 
 /// cipher patch: how an atlas lets go of the glyphs and SVGs no frame draws any more. Upstream
@@ -879,7 +882,16 @@ pub(crate) struct AtlasEntry {
 /// - it was last drawn before the previous sweep, at least [`AtlasSweep::EVERY`] ago, so no frame
 ///   the GPU still reads holds it when its place goes to another tile.
 ///
-/// Images are left to their own `remove`.
+/// An image stays until its caller drops it ([`Self::drop_image`]). Upstream frees a dropped
+/// image's texture once every image in it is dropped, and gives none of their places back before
+/// that, so one image kept holds the places of all that were made again beside it. Here each
+/// place is given back by itself, and only once no frame can still be read from it:
+/// - the frames a cached view keeps it in are frames that hold it, as above;
+/// - the last frame that held it is behind the [`Self::UNREAD`] newest ones, the only ones the GPU
+///   may still have to read, and [`Self::UNREAD_FOR`] ago.
+///
+/// So the pixels of a place are never written while a frame draws it. An image painted again after
+/// it was dropped stays, as a new one does, until it is dropped again.
 #[cfg_attr(
     not(any(target_os = "macos", test, feature = "test-support")),
     allow(dead_code)
@@ -888,6 +900,12 @@ pub(crate) struct AtlasSweep {
     swept: u64,
     every: Duration,
     last: Option<Instant>,
+    /// How many frames it was shown.
+    frame: u64,
+    /// [`Self::UNREAD_FOR`], or `every` where that is less.
+    unread_for: Duration,
+    /// The images dropped whose places are not given back yet.
+    dropped: Vec<AtlasKey>,
 }
 
 #[cfg_attr(
@@ -899,11 +917,23 @@ impl AtlasSweep {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const EVERY: Duration = Duration::from_secs(30);
 
+    /// How many frames, the one just drawn among them, the GPU may still have to read. A Metal
+    /// layer has three drawables (`set_maximum_drawable_count`), so a frame is not presented
+    /// before the third one back is read whole.
+    pub(crate) const UNREAD: u64 = 3;
+
+    /// How long after its last frame an image's place waits at the least, for frames drawn and
+    /// never presented, which wait for no drawable.
+    pub(crate) const UNREAD_FOR: Duration = Duration::from_millis(250);
+
     pub(crate) fn new(every: Duration) -> Self {
         Self {
             swept: 0,
             every,
             last: None,
+            frame: 0,
+            unread_for: every.min(Self::UNREAD_FOR),
+            dropped: Vec::new(),
         }
     }
 
@@ -912,28 +942,82 @@ impl AtlasSweep {
         AtlasEntry {
             tile,
             used: self.swept,
+            dropped: None,
         }
     }
 
     /// `entry`'s tile painted now.
     pub(crate) fn touch(&self, entry: &mut AtlasEntry) {
         entry.used = self.swept;
+        entry.dropped = None;
     }
 
-    /// A sweep of `tiles` when one is due at `now`, `scene` being the frame just drawn: the tiles
-    /// let go, taken out of `tiles`. The first call only starts the clock.
+    /// `key`'s image, kept as `entry`, dropped by its caller at `now`. The frame drawn last may
+    /// hold it.
+    pub(crate) fn drop_image(&mut self, key: &AtlasKey, entry: &mut AtlasEntry, now: Instant) {
+        if entry.dropped.is_none() {
+            self.dropped.push(key.clone());
+        }
+        entry.dropped = Some((self.frame, now));
+    }
+
+    /// The places of dropped images that no frame can still be read from, taken out of `tiles`,
+    /// `scene` being the frame just drawn, at `now`.
+    fn given_back(
+        &mut self,
+        now: Instant,
+        tiles: &mut collections::FxHashMap<AtlasKey, AtlasEntry>,
+        scene: &Scene,
+    ) -> Vec<AtlasTile> {
+        let mut freed = Vec::new();
+        if self.dropped.is_empty() {
+            return freed;
+        }
+        let drawn: collections::FxHashSet<(AtlasTextureId, u32)> = scene
+            .polychrome_sprites
+            .iter()
+            .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id.0))
+            .collect();
+        let (frame, unread_for) = (self.frame, self.unread_for);
+        self.dropped.retain(|key| {
+            let Some(entry) = tiles.get_mut(key) else {
+                return false;
+            };
+            let Some((last, at)) = entry.dropped else {
+                return false;
+            };
+            if drawn.contains(&(entry.tile.texture_id, entry.tile.tile_id.0)) {
+                entry.dropped = Some((frame, now));
+                return true;
+            }
+            if frame - last < Self::UNREAD || now.saturating_duration_since(at) < unread_for {
+                return true;
+            }
+            if let Some(entry) = tiles.remove(key) {
+                freed.push(entry.tile);
+            }
+            false
+        });
+        freed
+    }
+
+    /// The frame just drawn, `scene`, at `now`: the places given back ([`Self::given_back`]) and,
+    /// when a sweep of `tiles` is due, the tiles it lets go, all taken out of `tiles`. The first
+    /// call starts the sweeps' clock.
     pub(crate) fn sweep(
         &mut self,
         now: Instant,
         tiles: &mut collections::FxHashMap<AtlasKey, AtlasEntry>,
         scene: &Scene,
     ) -> Vec<AtlasTile> {
+        self.frame += 1;
+        let mut freed = self.given_back(now, tiles, scene);
         let Some(last) = self.last else {
             self.last = Some(now);
-            return Vec::new();
+            return freed;
         };
         if now.saturating_duration_since(last) < self.every {
-            return Vec::new();
+            return freed;
         }
         self.last = Some(now);
         self.swept += 1;
@@ -945,7 +1029,6 @@ impl AtlasSweep {
             .chain(scene.polychrome_sprites.iter().map(|sprite| &sprite.tile))
             .map(|tile| (tile.texture_id, tile.tile_id.0))
             .collect();
-        let mut freed = Vec::new();
         tiles.retain(|key, entry| {
             if drawn.contains(&(entry.tile.texture_id, entry.tile.tile_id.0)) {
                 entry.used = swept;
@@ -956,7 +1039,7 @@ impl AtlasSweep {
             }
             keep
         });
-        // What it rests on: every glyph and SVG the frame just drawn holds is still kept. A
+        // What it rests on: every glyph, SVG and image the frame just drawn holds is still kept. A
         // primitive copied from an older frame would show here as a tile let go.
         #[cfg(debug_assertions)]
         {
@@ -964,9 +1047,8 @@ impl AtlasSweep {
                 .values()
                 .map(|entry| (entry.tile.texture_id, entry.tile.tile_id.0))
                 .collect();
-            for sprite in &scene.monochrome_sprites {
-                let tile = (sprite.tile.texture_id, sprite.tile.tile_id.0);
-                debug_assert!(kept.contains(&tile), "a drawn tile was let go: {tile:?}");
+            for tile in &drawn {
+                debug_assert!(kept.contains(tile), "a drawn tile was let go: {tile:?}");
             }
         }
         freed
@@ -2095,7 +2177,9 @@ impl From<String> for ClipboardString {
 #[cfg(test)]
 mod atlas_sweep_tests {
     use super::*;
-    use crate::{FontId, GlyphId, ImageId, MonochromeSprite, TransformationMatrix};
+    use crate::{
+        FontId, GlyphId, ImageId, MonochromeSprite, PolychromeSprite, TransformationMatrix,
+    };
 
     fn glyph(id: u32) -> AtlasKey {
         AtlasKey::Glyph(RenderGlyphParams {
@@ -2135,6 +2219,148 @@ mod atlas_sweep_tests {
             });
         }
         scene
+    }
+
+    type Tiles = collections::FxHashMap<AtlasKey, AtlasEntry>;
+
+    fn image(id: usize) -> AtlasKey {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    }
+
+    /// An image's place.
+    fn place(id: u32) -> AtlasTile {
+        AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            ..tile(id)
+        }
+    }
+
+    /// A frame whose images stand in the places `ids`.
+    fn images(ids: &[u32]) -> Scene {
+        let mut scene = Scene::default();
+        for &id in ids {
+            scene.polychrome_sprites.push(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                grayscale: false,
+                opacity: 1.,
+                bounds: Bounds::default(),
+                content_mask: Default::default(),
+                corner_radii: Default::default(),
+                tile: place(id),
+            });
+        }
+        scene
+    }
+
+    fn drop_at(sweep: &mut AtlasSweep, tiles: &mut Tiles, id: usize, now: Instant) {
+        let key = image(id);
+        sweep.drop_image(&key, tiles.get_mut(&key).unwrap(), now);
+    }
+
+    #[test]
+    fn a_dropped_images_place_waits_for_every_frame_that_may_still_be_read() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut sweep = AtlasSweep::new(AtlasSweep::EVERY);
+        let mut tiles = Tiles::default();
+        for id in 1..=3 {
+            tiles.insert(image(id), sweep.entry(place(id as u32)));
+        }
+        for frame in 0..10 {
+            let freed = sweep.sweep(at(100 * frame), &mut tiles, &images(&[1]));
+            assert!(freed.is_empty(), "nobody dropped one, drawn or not");
+        }
+
+        // The first is dropped, and a cached view's frames go on holding it for two more.
+        drop_at(&mut sweep, &mut tiles, 1, at(950));
+        for (ms, held) in [(1000, true), (1100, true), (1200, false), (1300, false)] {
+            let frame = images(if held { &[1] } else { &[] });
+            let freed = sweep.sweep(at(ms), &mut tiles, &frame);
+            assert!(
+                freed.is_empty(),
+                "at {ms}: a frame that held it may still be read"
+            );
+        }
+        let freed = sweep.sweep(at(1400), &mut tiles, &images(&[]));
+        assert_eq!(freed, [place(1)], "the third frame without it");
+        assert!(!tiles.contains_key(&image(1)));
+
+        // Frames that come faster than any is presented count for nothing by themselves.
+        drop_at(&mut sweep, &mut tiles, 2, at(1450));
+        for ms in (1458..1700).step_by(8) {
+            let freed = sweep.sweep(at(ms), &mut tiles, &images(&[]));
+            assert!(freed.is_empty(), "at {ms}: too soon");
+        }
+        let freed = sweep.sweep(at(1700), &mut tiles, &images(&[]));
+        assert_eq!(freed, [place(2)]);
+
+        // Painted again, the third is its caller's until it is dropped again.
+        drop_at(&mut sweep, &mut tiles, 3, at(1700));
+        sweep.touch(tiles.get_mut(&image(3)).unwrap());
+        for frame in 18..28 {
+            let freed = sweep.sweep(at(100 * frame), &mut tiles, &images(&[]));
+            assert!(freed.is_empty(), "its caller's again");
+        }
+        drop_at(&mut sweep, &mut tiles, 3, at(2750));
+        let freed: Vec<AtlasTile> = (28..32)
+            .flat_map(|frame| sweep.sweep(at(100 * frame), &mut tiles, &images(&[])))
+            .collect();
+        assert_eq!(freed, [place(3)]);
+        assert!(tiles.is_empty());
+    }
+
+    /// Twelve windows, each drawn from an image it makes again at its own pace, the first at every
+    /// frame. A new image is written into the place given back last, or into a new one. (Knockout:
+    /// `UNREAD` at 2.)
+    #[test]
+    fn a_place_a_frame_still_draws_is_never_written() {
+        let start = Instant::now();
+        let mut sweep = AtlasSweep::new(Duration::ZERO);
+        let mut tiles = Tiles::default();
+        let (mut free, mut places, mut made) = (Vec::new(), 0, 0);
+        let mut shown: [Option<(usize, u32)>; 12] = [None; 12];
+        // The places held by the frames the GPU may still have to read.
+        let mut unread: Vec<Vec<u32>> = Vec::new();
+        for frame in 0..400_u32 {
+            let now = start + Duration::from_millis(8) * frame;
+            for (window, shown) in shown.iter_mut().enumerate() {
+                if frame as usize % (window + 1) != 0 {
+                    continue;
+                }
+                if let Some((old, _)) = shown.take() {
+                    drop_at(&mut sweep, &mut tiles, old, now);
+                }
+                let written = free.pop().unwrap_or_else(|| {
+                    places += 1;
+                    places
+                });
+                assert!(
+                    !unread.iter().any(|held| held.contains(&written)),
+                    "frame {frame} writes place {written}, which one before it draws"
+                );
+                made += 1;
+                tiles.insert(image(made), sweep.entry(place(written)));
+                *shown = Some((made, written));
+            }
+            let held: Vec<u32> = shown.iter().flatten().map(|(_, place)| *place).collect();
+            let freed = sweep.sweep(now, &mut tiles, &images(&held));
+            free.extend(freed.iter().map(|tile| tile.tile_id.0));
+            unread.push(held);
+            if unread.len() > 3 {
+                unread.remove(0);
+            }
+        }
+        assert!(
+            places < 40,
+            "{made} images were made in {places} places: they come back"
+        );
     }
 
     #[test]
