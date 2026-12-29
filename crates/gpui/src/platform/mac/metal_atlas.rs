@@ -1,11 +1,10 @@
 use crate::{
     AtlasEntry, AtlasKey, AtlasSweep, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds,
-    DevicePixels, PlatformAtlas, Point, Scene, Size, platform::AtlasTextureList,
+    DevicePixels, PlatformAtlas, Point, Scene, Size, TexturePacker, platform::AtlasTextureList,
 };
 use anyhow::{Context as _, Result};
 use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
-use etagere::BucketedAtlasAllocator;
 use metal::Device;
 use parking_lot::Mutex;
 use std::borrow::Cow;
@@ -77,9 +76,14 @@ impl PlatformAtlas for MetalAtlas {
             .flatten()
         {
             usage.textures += 1;
-            usage.bytes += texture.metal_texture.width()
+            let bytes = texture.metal_texture.width()
                 * texture.metal_texture.height()
                 * u64::from(texture.bytes_per_pixel());
+            usage.bytes += bytes;
+            // cipher patch: Metal's own count of the texture, which may round it up.
+            if texture.id.kind == AtlasTextureKind::Polychrome {
+                usage.image_bytes += bytes.max(texture.metal_texture.allocated_size());
+            }
         }
         usage
     }
@@ -248,7 +252,7 @@ impl MetalAtlasState {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
-            allocator: etagere::BucketedAtlasAllocator::new(size.into()),
+            allocator: TexturePacker::new(kind, size.into()),
             metal_texture: AssertSend(metal_texture),
             live_atlas_keys: 0,
         };
@@ -276,7 +280,7 @@ impl MetalAtlasState {
 
 struct MetalAtlasTexture {
     id: AtlasTextureId,
-    allocator: BucketedAtlasAllocator,
+    allocator: TexturePacker,
     metal_texture: AssertSend<metal::Texture>,
     live_atlas_keys: u32,
 }
@@ -368,6 +372,82 @@ mod sweep_tests {
         FontId, GlyphId, ImageId, PolychromeSprite, RenderGlyphParams, RenderImageParams, px, size,
     };
     use std::time::Duration;
+
+    /// Two images side by side in one texture, one of them dropped: once no frame can still be read
+    /// from its place, the next image of its size stands there, and the other has not moved.
+    #[test]
+    fn the_place_of_an_image_dropped_beside_another_is_taken_by_the_next() {
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let atlas = MetalAtlas::new(device);
+        atlas.0.lock().sweep = AtlasSweep::new(Duration::ZERO);
+        let image = |id: usize| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |key: &AtlasKey| {
+            let bytes = vec![0_u8; 204 * 122 * 4];
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        size(DevicePixels(204), DevicePixels(122)),
+                        Cow::Owned(bytes.clone()),
+                    )))
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let (dropped, stays) = (insert(&image(1)), insert(&image(2)));
+        assert_eq!(dropped.texture_id, stays.texture_id, "one texture");
+        assert_eq!(dropped.bounds.origin.y, stays.bounds.origin.y, "one row");
+        atlas.remove(&image(1));
+        let elsewhere = insert(&image(3));
+        assert_ne!(elsewhere.bounds, dropped.bounds, "not before the frames");
+        for _ in 0..AtlasSweep::UNREAD {
+            atlas.sweep(&Scene::default());
+        }
+        let next = insert(&image(4));
+        assert_eq!(
+            (next.texture_id, next.bounds),
+            (dropped.texture_id, dropped.bounds)
+        );
+        assert_eq!(insert(&image(2)), stays);
+        assert_eq!(atlas.usage().textures, 1);
+    }
+
+    /// What the atlas says its image textures take is what Metal holds for them, whole: one of
+    /// 1024 pixels a side at 4 bytes a pixel, for an image of 16 pixels.
+    #[test]
+    fn the_bytes_of_an_image_texture_are_the_textures_own() {
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let atlas = MetalAtlas::new(device);
+        assert_eq!(atlas.usage().image_bytes, 0);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let tile = atlas
+            .get_or_insert_with(&key, &mut || {
+                Ok(Some((
+                    size(DevicePixels(4), DevicePixels(4)),
+                    Cow::Owned(vec![0_u8; 4 * 4 * 4]),
+                )))
+            })
+            .unwrap()
+            .unwrap();
+        let (said, whole) = (atlas.usage().image_bytes, 1024 * 1024 * 4);
+        let held = atlas.metal_texture(tile.texture_id).allocated_size();
+        assert_eq!(said, held.max(whole));
+        assert!(
+            (whole..whole + whole / 4).contains(&said),
+            "{said} bytes said, {held} held by Metal"
+        );
+    }
 
     #[test]
     fn a_texture_a_dropped_image_is_still_drawn_from_stays_until_no_frame_holds_it() {

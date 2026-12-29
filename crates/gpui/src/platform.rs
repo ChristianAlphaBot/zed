@@ -832,6 +832,9 @@ pub struct AtlasUsage {
     pub textures: usize,
     /// Their bytes: each texture's width times its height times its bytes per pixel.
     pub bytes: u64,
+    /// cipher patch: what the textures that hold images and emoji take on the GPU, each whole,
+    /// however few tiles are left in it.
+    pub image_bytes: u64,
     /// Tiles kept, by key.
     pub tiles: usize,
 }
@@ -885,7 +888,8 @@ pub(crate) struct AtlasEntry {
 /// An image stays until its caller drops it ([`Self::drop_image`]). Upstream frees a dropped
 /// image's texture once every image in it is dropped, and gives none of their places back before
 /// that, so one image kept holds the places of all that were made again beside it. Here each
-/// place is given back by itself, and only once no frame can still be read from it:
+/// place is given back by itself, to a packer that has it free again at once ([`TexturePacker`]),
+/// and only once no frame can still be read from it:
 /// - the frames a cached view keeps it in are frames that hold it, as above;
 /// - the last frame that held it is behind the [`Self::UNREAD`] newest ones, the only ones the GPU
 ///   may still have to read, and [`Self::UNREAD_FOR`] ago.
@@ -1052,6 +1056,47 @@ impl AtlasSweep {
             }
         }
         freed
+    }
+}
+
+/// cipher patch: what finds a tile its place in an atlas texture, and takes the place back.
+///
+/// Upstream packs every texture with [`etagere::BucketedAtlasAllocator`]. It lays tiles side by side
+/// in a bucket and has the bucket's room free again only once every tile in it is given back. That
+/// suits glyphs, which are small, many, and let go together. Images are few and large, and are made
+/// again one by one: one that stays would keep the places of all that were dropped beside it. So the
+/// textures that hold images are packed with [`etagere::AtlasAllocator`], which has each place free
+/// again by itself and joins it to the free ones round it.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum TexturePacker {
+    Glyphs(etagere::BucketedAtlasAllocator),
+    Images(etagere::AtlasAllocator),
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl TexturePacker {
+    /// The packer of an empty texture of `size` for tiles of `kind`.
+    pub(crate) fn new(kind: AtlasTextureKind, size: etagere::Size) -> Self {
+        match kind {
+            AtlasTextureKind::Monochrome => {
+                Self::Glyphs(etagere::BucketedAtlasAllocator::new(size))
+            }
+            AtlasTextureKind::Polychrome => Self::Images(etagere::AtlasAllocator::new(size)),
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, size: etagere::Size) -> Option<etagere::Allocation> {
+        match self {
+            Self::Glyphs(packer) => packer.allocate(size),
+            Self::Images(packer) => packer.allocate(size),
+        }
+    }
+
+    pub(crate) fn deallocate(&mut self, id: etagere::AllocId) {
+        match self {
+            Self::Glyphs(packer) => packer.deallocate(id),
+            Self::Images(packer) => packer.deallocate(id),
+        }
     }
 }
 
@@ -2361,6 +2406,40 @@ mod atlas_sweep_tests {
             places < 40,
             "{made} images were made in {places} places: they come back"
         );
+    }
+
+    /// Over the packers themselves, a texture of 1024 pixels a side filled with images of one size
+    /// and every other one given back: as many new ones find a place in it, and none stands on one
+    /// that stayed. With the glyphs' packer not one does. (Knockout: pack both kinds with it.)
+    #[test]
+    fn an_images_place_given_back_beside_others_is_free_again() {
+        let side = etagere::size2(1024, 1024);
+        let filled = |packer: &mut TexturePacker, size| {
+            std::iter::from_fn(|| packer.allocate(size)).collect::<Vec<etagere::Allocation>>()
+        };
+        for (wide, high, fit) in [(204, 122, 40), (324, 192, 15)] {
+            let size = etagere::size2(wide, high);
+            for kind in [AtlasTextureKind::Polychrome, AtlasTextureKind::Monochrome] {
+                let mut packer = TexturePacker::new(kind, side);
+                let first = filled(&mut packer, size);
+                let (gone, stayed): (Vec<_>, Vec<_>) =
+                    first.iter().enumerate().partition(|(n, _)| n % 2 == 0);
+                for (_, place) in &gone {
+                    packer.deallocate(place.id);
+                }
+                let again = filled(&mut packer, size);
+                if kind == AtlasTextureKind::Monochrome {
+                    assert!(again.is_empty(), "{size:?}: a bucket frees whole");
+                    continue;
+                }
+                assert_eq!(first.len(), fit, "{size:?}");
+                assert_eq!(again.len(), gone.len(), "{size:?}: each place given back");
+                for new in &again {
+                    let on = |old: &etagere::Allocation| new.rectangle.intersects(&old.rectangle);
+                    assert!(!stayed.iter().any(|(_, old)| on(old)), "{size:?}: {new:?}");
+                }
+            }
+        }
     }
 
     #[test]
